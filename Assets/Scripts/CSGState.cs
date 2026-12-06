@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Text;
+using System.IO;
 using UnityEngine;
 
 public sealed class CSGHistory
@@ -442,43 +442,98 @@ public static class CSGObjExporter
 {
     public static string Serialize(IEnumerable<KeyValuePair<string, Mesh>> meshes)
     {
-        var output = new StringBuilder("# CSG Studio OBJ\n");
+        using var output = new StringWriter(CultureInfo.InvariantCulture);
+        Write(output, meshes);
+        return output.ToString();
+    }
+
+    internal static void Save(string path, IEnumerable<KeyValuePair<string, Mesh>> meshes)
+    {
+        string temporaryPath = Path.Combine(Path.GetDirectoryName(path), ".csg-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using (var output = new StreamWriter(temporaryPath))
+                Write(output, meshes);
+            if (File.Exists(path))
+                File.Replace(temporaryPath, path, null);
+            else
+                File.Move(temporaryPath, path);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+                File.Delete(temporaryPath);
+        }
+    }
+
+    private static void Write(TextWriter output, IEnumerable<KeyValuePair<string, Mesh>> meshes)
+    {
+        output.Write("# CSG Studio OBJ\n");
+        var numberBuffer = new char[32];
         int offset = 1;
         int normalOffset = 1;
         int count = 0;
         foreach (var item in meshes)
         {
             Mesh mesh = item.Value;
-            if (mesh == null || mesh.vertexCount == 0 || mesh.triangles.Length == 0)
+            if (mesh == null || mesh.vertexCount == 0)
                 continue;
-            output.Append("o ").Append(item.Key.Replace('\n', '_').Replace('\r', '_')).Append('\n');
+            int[] triangles = mesh.triangles;
+            if (triangles.Length == 0)
+                continue;
+
+            output.Write("o ");
+            output.Write(item.Key.Replace('\n', '_').Replace('\r', '_'));
+            output.Write('\n');
             foreach (Vector3 vertex in mesh.vertices)
-                output.Append("v ").Append(Format(vertex.x)).Append(' ').Append(Format(vertex.y))
-                    .Append(' ').Append(Format(vertex.z)).Append('\n');
+                WriteVector(output, "v ", vertex, numberBuffer);
             Vector3[] normals = mesh.normals;
             bool hasNormals = normals.Length == mesh.vertexCount;
             foreach (Vector3 normal in normals)
-                output.Append("vn ").Append(Format(normal.x)).Append(' ').Append(Format(normal.y))
-                    .Append(' ').Append(Format(normal.z)).Append('\n');
-            int[] triangles = mesh.triangles;
+                WriteVector(output, "vn ", normal, numberBuffer);
             for (int i = 0; i < triangles.Length; i += 3)
             {
-                output.Append("f");
+                output.Write('f');
                 for (int j = 0; j < 3; j++)
                 {
-                    int index = triangles[i + j] + offset;
-                    output.Append(' ').Append(index);
-                    if (hasNormals) output.Append("//").Append(triangles[i + j] + normalOffset);
+                    int index = triangles[i + j];
+                    output.Write(' ');
+                    WriteIndex(output, index + offset, numberBuffer);
+                    if (hasNormals)
+                    {
+                        output.Write("//");
+                        WriteIndex(output, index + normalOffset, numberBuffer);
+                    }
                 }
-                output.Append('\n');
+                output.Write('\n');
             }
             offset += mesh.vertexCount;
             normalOffset += normals.Length;
             count++;
         }
         if (count == 0) throw new InvalidOperationException("There are no preview meshes to export.");
-        return output.ToString();
     }
 
-    private static string Format(float value) => value.ToString("R", CultureInfo.InvariantCulture);
+    private static void WriteVector(TextWriter output, string prefix, Vector3 value, char[] buffer)
+    {
+        output.Write(prefix);
+        WriteCoordinate(output, value.x, buffer);
+        output.Write(' ');
+        WriteCoordinate(output, value.y, buffer);
+        output.Write(' ');
+        WriteCoordinate(output, value.z, buffer);
+        output.Write('\n');
+    }
+
+    private static void WriteCoordinate(TextWriter output, float value, char[] buffer)
+    {
+        value.TryFormat(buffer, out int length, "R", CultureInfo.InvariantCulture);
+        output.Write(buffer, 0, length);
+    }
+
+    private static void WriteIndex(TextWriter output, int value, char[] buffer)
+    {
+        value.TryFormat(buffer, out int length, provider: CultureInfo.InvariantCulture);
+        output.Write(buffer, 0, length);
+    }
 }
