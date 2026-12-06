@@ -22,6 +22,7 @@ public sealed class CSGRuntimeUI : MonoBehaviour
     private const string ClipboardPrefix = "CSG Studio selection\n";
     private const int PreviewCellsPerAxis = 64;
     private const int PreviewSampleBudget = 500_000; // For quicker render, so use a lower budget
+    private const double CameraOrbitDuration = 8.0;
 
     private sealed class PreviewInstance
     {
@@ -96,6 +97,7 @@ public sealed class CSGRuntimeUI : MonoBehaviour
     private VisualElement m_previewMenu;
     private Button m_pixelArtButton;
     private Button m_texelSplatButton;
+    private Button m_cameraOrbitButton;
     private TexelSplatProbe m_texelSplatProbe;
     private bool m_texelSplatCaptureRequested;
     private Vector2 m_previewMenuPosition;
@@ -122,6 +124,8 @@ public sealed class CSGRuntimeUI : MonoBehaviour
     private float m_cameraDistance = 10f;
     private float m_yaw;
     private float m_pitch;
+    private float m_cameraOrbitStartYaw;
+    private double? m_cameraOrbitStartedAt;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void Bootstrap()
@@ -166,10 +170,7 @@ public sealed class CSGRuntimeUI : MonoBehaviour
         m_originalCameraPosition = m_camera.transform.position;
         m_originalCameraRotation = m_camera.transform.rotation;
         m_cameraInitialized = true;
-        Vector3 direction = m_camera.transform.position - m_cameraTarget;
-        m_cameraDistance = Mathf.Max(direction.magnitude, 0.1f);
-        m_yaw = Mathf.Atan2(direction.x, -direction.z) * Mathf.Rad2Deg;
-        m_pitch = Mathf.Asin(Mathf.Clamp(direction.y / m_cameraDistance, -1f, 1f)) * Mathf.Rad2Deg;
+        ReadCameraOrbitPosition();
 
         if (FindAnyObjectByType<EventSystem>() == null)
         {
@@ -198,6 +199,8 @@ public sealed class CSGRuntimeUI : MonoBehaviour
 
     private void LateUpdate()
     {
+        UpdateCameraOrbit();
+
         if (!m_texelSplatCaptureRequested || m_texelSplatProbe == null)
             return;
 
@@ -216,6 +219,7 @@ public sealed class CSGRuntimeUI : MonoBehaviour
 
     private void OnDisable()
     {
+        StopCameraOrbit();
         ReleaseTexelSplatProbe();
     }
 
@@ -258,6 +262,7 @@ public sealed class CSGRuntimeUI : MonoBehaviour
         actions.Add(new Button(NewDocument) { text = "New" });
         actions.Add(new Button(ShowSaveStateDialog) { text = "Save" });
         actions.Add(new Button(ShowImportStateDialog) { text = "Import" });
+        actions.Add(new Button(ShowAddStateDialog) { text = "Add", tooltip = "Add a CSG JSON to the current workspace" });
         actions.Add(new Button(ShowExportObjDialog) { text = "Export OBJ" });
         header.Add(actions);
         root.Add(header);
@@ -403,6 +408,9 @@ public sealed class CSGRuntimeUI : MonoBehaviour
         m_texelSplatButton = new Button(ToggleTexelSplat) { name = "texel-splat-toggle" };
         m_texelSplatButton.AddToClassList("menu-item");
         m_previewMenu.Add(m_texelSplatButton);
+        m_cameraOrbitButton = new Button(ToggleCameraOrbit) { name = "camera-orbit", text = "Orbit 360°" };
+        m_cameraOrbitButton.AddToClassList("menu-item");
+        m_previewMenu.Add(m_cameraOrbitButton);
         m_previewMenu.RegisterCallback<PointerDownEvent>(evt => evt.StopPropagation());
         m_canvas.RegisterCallback<PointerMoveEvent>(OnGraphPointerMove);
         m_canvas.RegisterCallback<PointerUpEvent>(OnGraphPointerUp);
@@ -685,6 +693,17 @@ public sealed class CSGRuntimeUI : MonoBehaviour
 
         PlaceCopiedNodes(added, GetGraphBounds(added), origin + Vector2.one * 24);
         AddCopiedNodeViews(added);
+        SelectAddedNodes(added);
+        CloseAddMenu();
+        m_canvas.Focus();
+        RefreshGraphPreviews(_ => false);
+        RecordHistory();
+        if (!m_previewError)
+            m_status.text = m_selected.Count == 1 ? "Pasted 1 card." : "Pasted " + m_selected.Count + " cards.";
+    }
+
+    private void SelectAddedNodes(List<CSGStorage.Entity> added)
+    {
         ClearSelection();
         foreach (var entity in added)
         {
@@ -696,12 +715,6 @@ public sealed class CSGRuntimeUI : MonoBehaviour
             }
         }
         UpdateSelection();
-        CloseAddMenu();
-        m_canvas.Focus();
-        RefreshGraphPreviews(_ => false);
-        RecordHistory();
-        if (!m_previewError)
-            m_status.text = m_selected.Count == 1 ? "Pasted 1 card." : "Pasted " + m_selected.Count + " cards.";
     }
 
     private void OnKeyDown(KeyDownEvent evt)
@@ -803,6 +816,11 @@ public sealed class CSGRuntimeUI : MonoBehaviour
         ShowFileDialog(false, m_statePath, "Import CSG state", "CSG State", ".json", ImportState);
     }
 
+    private void ShowAddStateDialog()
+    {
+        ShowFileDialog(false, m_statePath, "Add CSG state", "CSG State", ".json", AddState);
+    }
+
     private void ShowExportObjDialog()
     {
         ShowFileDialog(true, m_objPath, "Export OBJ", "OBJ", ".obj", ExportObj);
@@ -869,20 +887,54 @@ public sealed class CSGRuntimeUI : MonoBehaviour
         }
     }
 
+    private void AddState(string path)
+    {
+        CSGStorage snapshot;
+        List<CSGStorage.Entity> added;
+        try
+        {
+            snapshot = CSGState.Deserialize(File.ReadAllText(path));
+            added = CSGCustomShapes.AddCopy(m_storage, snapshot);
+        }
+        catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException ||
+            exception is ArgumentException || exception is NotSupportedException || exception is FormatException ||
+            exception is InvalidOperationException)
+        {
+            ReportFileError("Add failed", exception);
+            return;
+        }
+
+        foreach (var shape in snapshot.CustomShapes)
+            if (!HasCustomShapeName(shape.name))
+                m_storage.AddCustomShape(shape.name, shape.state);
+        if (snapshot.CustomShapes.Count > 0)
+            RefreshCustomMenu();
+
+        if (added.Count > 0)
+        {
+            AddCopiedNodeViews(added);
+            SelectAddedNodes(added);
+            RefreshGraphPreviews(_ => false);
+        }
+        RecordHistory();
+        if (!m_previewError)
+            m_status.text = "Added " + Path.GetFileName(path) + ".";
+    }
+
     private void ExportObj(string path)
     {
         try
         {
+            path = Path.GetFullPath(path);
             RefreshFullDetailPreviews();
             if (m_previewError)
-                throw new InvalidOperationException("Fix the preview error before exporting.");
+                throw new InvalidOperationException(m_status.text);
             var meshes = new List<KeyValuePair<string, Mesh>>();
             foreach (var entity in m_storage.Entities)
                 if (m_previews.TryGetValue(entity.node, out var preview))
                     meshes.Add(new KeyValuePair<string, Mesh>("CSG_" + entity.id, preview.mesh));
-            string obj = CSGObjExporter.Serialize(meshes);
-            File.WriteAllText(path, obj);
-            m_objPath = Path.GetFullPath(path);
+            CSGObjExporter.Save(path, meshes);
+            m_objPath = path;
             m_status.text = "Exported OBJ to " + m_objPath;
         }
         catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException ||
@@ -2157,6 +2209,7 @@ public sealed class CSGRuntimeUI : MonoBehaviour
         }
         if (evt.button != 0)
             return;
+        StopCameraOrbit();
         m_activePointer = evt.pointerId;
         m_lastPointer = evt.position;
         m_viewport.CapturePointer(evt.pointerId);
@@ -2203,9 +2256,56 @@ public sealed class CSGRuntimeUI : MonoBehaviour
 
     private void OnViewportWheel(WheelEvent evt)
     {
+        StopCameraOrbit();
         m_cameraDistance = Mathf.Clamp(m_cameraDistance * Mathf.Exp(evt.delta.y * 0.05f), 0.5f, 100f);
         UpdateCameraPosition();
         evt.StopPropagation();
+    }
+
+    private void ToggleCameraOrbit()
+    {
+        if (m_cameraOrbitStartedAt.HasValue)
+            StopCameraOrbit();
+        else
+        {
+            m_camera.transform.position = m_originalCameraPosition;
+            ReadCameraOrbitPosition();
+            m_cameraOrbitStartYaw = m_yaw;
+            m_cameraOrbitStartedAt = Time.unscaledTimeAsDouble;
+            m_cameraOrbitButton.text = "Stop orbit";
+        }
+        m_previewMenu.style.display = DisplayStyle.None;
+    }
+
+    private void UpdateCameraOrbit()
+    {
+        if (m_cameraOrbitStartedAt is not double startedAt || m_camera == null)
+            return;
+
+        float progress = Mathf.Clamp01((float)((Time.unscaledTimeAsDouble - startedAt) / CameraOrbitDuration));
+        if (progress < 1f)
+            m_yaw = m_cameraOrbitStartYaw + 360f * progress;
+        else
+        {
+            m_yaw = m_cameraOrbitStartYaw;
+            StopCameraOrbit();
+        }
+        UpdateCameraPosition();
+    }
+
+    private void StopCameraOrbit()
+    {
+        m_cameraOrbitStartedAt = null;
+        if (m_cameraOrbitButton != null)
+            m_cameraOrbitButton.text = "Orbit 360°";
+    }
+
+    private void ReadCameraOrbitPosition()
+    {
+        Vector3 direction = m_camera.transform.position - m_cameraTarget;
+        m_cameraDistance = Mathf.Max(direction.magnitude, 0.1f);
+        m_yaw = Mathf.Atan2(-direction.x, -direction.z) * Mathf.Rad2Deg;
+        m_pitch = Mathf.Asin(Mathf.Clamp(direction.y / m_cameraDistance, -1f, 1f)) * Mathf.Rad2Deg;
     }
 
     private void UpdateCameraPosition()
