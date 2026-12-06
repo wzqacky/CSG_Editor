@@ -45,10 +45,11 @@ Shader "Hidden/TexelSplat/Splat"
                 // instanceID chooses a pixel in the current face's texture
                 uint2 cell = uint2(input.instanceID % size, input.instanceID / size);
                 float d = LOAD_TEXTURE2D(_ProbeDepth, int2(cell)).r;
-
+                
+                // Skip rendering a splat if the corresponding pixel probe texel did not hit anything
                 if (d <= 0.0)
                 {
-                    output.positionCS = float4(2.0, 2.0, 2.0, 1.0);
+                    output.positionCS = float4(2.0, 2.0, 2.0, 1.0); // Would be clipped
                     output.color = 0.0;
                     return output;
                 }

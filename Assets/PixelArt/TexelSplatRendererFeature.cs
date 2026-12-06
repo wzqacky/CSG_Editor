@@ -59,6 +59,8 @@ public sealed class TexelSplatRendererFeature : ScriptableRendererFeature
     public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
     {
         Camera camera = renderingData.cameraData.camera;
+
+        // For Probe capture camera: add depth and color pass
         if (camera != null && camera.TryGetComponent(out TexelSplatCaptureCamera marker))
         {
             if (depthMaterial != null && marker.DepthTarget != null)
@@ -74,6 +76,7 @@ public sealed class TexelSplatRendererFeature : ScriptableRendererFeature
             return;
         }
 
+        // For View camera, add splat pass
         TexelSplatProbe probe = PreviewProbe?.ViewCamera == camera ? PreviewProbe : ActiveProbe;
         if (probe == null || !probe.Ready || camera != probe.ViewCamera || splatMaterial == null)
             return;
